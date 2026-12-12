@@ -1,3 +1,4 @@
+import PostalMime, { addressParser } from 'postal-mime';
 import { Resend } from 'resend';
 
 import { env } from '../config/env';
@@ -86,17 +87,48 @@ export async function forwardReceivedEmail(input: ForwardReceivedEmailInput) {
   const response =
     input.passthrough === false
       ? await forwardReceivedEmailWithIntro(input)
-      : await resend.emails.receiving.forward({
-          emailId: input.emailId,
-          to: input.to,
-          from: env.EMAIL_FROM
-        });
+      : await forwardReceivedEmailWithReplyTo(resend, input);
 
   if (response.error) {
     throw new Error(`Received email forward failed: ${response.error.message}`);
   }
 
   return response.data;
+}
+
+async function forwardReceivedEmailWithReplyTo(client: Resend, input: Pick<ForwardReceivedEmailInput, 'emailId' | 'to'>) {
+  const { data: email, error } = await client.emails.receiving.get(input.emailId);
+  if (error) {
+    throw new Error(`Received email lookup failed: ${error.message}`);
+  }
+
+  if (!email.raw?.download_url) {
+    throw new Error('Raw email content is not available for this email');
+  }
+
+  const rawResponse = await fetch(email.raw.download_url);
+  if (!rawResponse.ok) {
+    throw new Error(`Failed to download raw email content: ${rawResponse.status}`);
+  }
+
+  const message = await PostalMime.parse(await rawResponse.arrayBuffer(), { attachmentEncoding: 'base64' });
+  const replyTo = addressParser(email.reply_to?.filter(Boolean).join(', ') || email.from, { flatten: true })
+    .flatMap((mailbox) => mailbox.address ? [mailbox.address] : []);
+
+  return client.emails.send({
+    from: env.EMAIL_FROM,
+    to: input.to,
+    subject: email.subject || '(no subject)',
+    text: message.text || (message.html ? '' : '(No message body)'),
+    html: message.html || undefined,
+    replyTo: replyTo.length ? replyTo : undefined,
+    attachments: message.attachments.map((attachment) => ({
+      filename: attachment.filename ?? undefined,
+      content: attachment.content.toString(),
+      contentType: attachment.mimeType,
+      contentId: attachment.contentId?.replace(/^<|>$/g, '') || undefined
+    }))
+  });
 }
 
 async function forwardReceivedEmailWithIntro(input: Extract<ForwardReceivedEmailInput, { passthrough: false }>) {
